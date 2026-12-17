@@ -6,8 +6,9 @@ const CONFIG = {
   SAVE_INTERVAL_MS: 5000,
   SAVE_THROTTLE_MS: 1000,
   ENFORCER_INTERVAL_MS: 250,
-  ENFORCER_MAX_ATTEMPTS: 12,
+  ENFORCER_MAX_ATTEMPTS: 20,
   RESET_THRESHOLD_S: 5,
+  RESET_GUARD_THRESHOLD_S: 60,
   MIN_TIME_FOR_ENFORCE_S: 10,
   VIDEO_END_BUFFER_S: 0.5,
   MAX_CACHE_DAYS: 30,
@@ -19,6 +20,8 @@ let saveInterval = null;
 let enforcerInterval = null;
 let isEnforcing = false;
 let lastSaveTime = 0;
+let lastSeekIntentTime = 0;
+let allowResetOverwrite = false;
 let watchedCache = {};
 let currentObserver = null;
 let initGeneration = 0;
@@ -129,6 +132,8 @@ function cleanup() {
   cleanupListeners();
   currentVideoElement = null;
   isEnforcing = false;
+  lastSeekIntentTime = 0;
+  allowResetOverwrite = false;
   currentVodExpiry = null;
 
   if (saveInterval) {
@@ -177,9 +182,11 @@ async function initializeVideo(videoId, video) {
 
   if (savedTime && typeof savedTime === "number") {
     const performRestore = () => {
-      const seekTarget = video.duration
-        ? Math.min(savedTime, video.duration - CONFIG.VIDEO_END_BUFFER_S)
-        : savedTime;
+      const seekTarget =
+        Number.isFinite(video.duration) &&
+        video.duration > CONFIG.VIDEO_END_BUFFER_S
+          ? Math.min(savedTime, video.duration - CONFIG.VIDEO_END_BUFFER_S)
+          : savedTime;
       debugLog("restoring to time:", seekTarget);
       performSeek(video, seekTarget);
     };
@@ -222,9 +229,6 @@ function performSeek(video, targetTime) {
     }
     isEnforcing = false;
     enforcerAbortController.abort();
-    if (currentVideoId && video.currentTime >= CONFIG.RESET_THRESHOLD_S) {
-      saveProgress(currentVideoId, video.currentTime);
-    }
   };
 
   document.addEventListener("mousedown", killEnforcer, {
@@ -239,7 +243,7 @@ function performSeek(video, targetTime) {
   let retrySeekAttempts = 0;
 
   const onTimeUpdate = () => {
-    if (isEnforcing) return;
+    if (isEnforcing || video.seeking) return;
     if (!video.isConnected || !currentVideoId) {
       video.removeEventListener("timeupdate", onTimeUpdate);
       return;
@@ -264,6 +268,7 @@ function performSeek(video, targetTime) {
     }
 
     if (
+      !video.seeking &&
       targetTime > CONFIG.MIN_TIME_FOR_ENFORCE_S &&
       video.currentTime < CONFIG.RESET_THRESHOLD_S
     ) {
@@ -335,19 +340,72 @@ function setupSaver(videoId, video) {
 
   videoAbortController = new AbortController();
 
+  const markSeekIntent = (e) => {
+    if (
+      e.type === "keydown" &&
+      !["ArrowLeft", "ArrowRight", "Home", "End", "j", "J", "l", "L"].includes(
+        e.key,
+      ) &&
+      !(e.key >= "0" && e.key <= "9")
+    ) {
+      return;
+    }
+    lastSeekIntentTime = Date.now();
+  };
+
+  document.addEventListener("pointerdown", markSeekIntent, {
+    capture: true,
+    signal: videoAbortController.signal,
+  });
+  document.addEventListener("keydown", markSeekIntent, {
+    capture: true,
+    signal: videoAbortController.signal,
+  });
+
+  const onSeeked = () => {
+    if (
+      !isEnforcing &&
+      video.currentTime < CONFIG.RESET_GUARD_THRESHOLD_S &&
+      Date.now() - lastSeekIntentTime < 1000
+    ) {
+      allowResetOverwrite = true;
+    }
+    eventSave();
+  };
+
   video.addEventListener("pause", eventSave, {
     signal: videoAbortController.signal,
   });
-  video.addEventListener("seeked", eventSave, {
+  video.addEventListener("seeked", onSeeked, {
     signal: videoAbortController.signal,
   });
 }
 
 async function saveProgress(videoId, time) {
+  const existingTime = getWatchTime(watchedCache[videoId]);
+  if (
+    !allowResetOverwrite &&
+    existingTime > CONFIG.RESET_GUARD_THRESHOLD_S &&
+    time < CONFIG.RESET_GUARD_THRESHOLD_S
+  ) {
+    debugLog(
+      "saveProgress skip: protecting saved time " +
+        Math.floor(existingTime) +
+        " from low time " +
+        Math.floor(time),
+    );
+    return;
+  }
+
+  if (time >= CONFIG.RESET_GUARD_THRESHOLD_S) {
+    allowResetOverwrite = false;
+  }
+
   lastSaveTime = Date.now();
   debugLog("saveProgress: videoId=" + videoId + " time=" + Math.floor(time));
   const data = { time: time, updated: lastSaveTime };
   if (currentVodExpiry) data.expiresAt = currentVodExpiry;
+  watchedCache[videoId] = data;
   await storageSet({ [videoId]: data });
   debugLog("saveProgress done for " + videoId);
 }
@@ -365,7 +423,9 @@ function parseDurationToSeconds(durationStr) {
 
   const parts = durationStr.trim().split(":").map(Number);
 
-  if (parts.length === 3) {
+  if (parts.length === 4) {
+    return parts[0] * 86400 + parts[1] * 3600 + parts[2] * 60 + parts[3];
+  } else if (parts.length === 3) {
     return parts[0] * 3600 + parts[1] * 60 + parts[2];
   } else if (parts.length === 2) {
     return parts[0] * 60 + parts[1];
@@ -445,7 +505,7 @@ function processThumbnails() {
 
 function injectVisualFeedback(linkElement, watchedSeconds) {
   const durationElement = Array.from(linkElement.querySelectorAll("div")).find(
-    (element) => /^\d+:\d{2}(:\d{2})?$/.test(element.textContent.trim()),
+    (element) => /^\d+:\d{2}(:\d{2}){0,2}$/.test(element.textContent.trim()),
   );
   if (!durationElement) return;
 
