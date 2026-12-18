@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const { packageTarget } = require("./package");
 
 const SRC_DIR = path.join(__dirname, "..", "src");
 const MANIFESTS_DIR = path.join(__dirname, "..", "manifests");
@@ -75,3 +76,8 @@ cleanDir(DIST_DIR);
 build("firefox");
 
 build("chrome");
+
+if (!isDev) {
+  packageTarget("firefox");
+  packageTarget("chrome");
+}
