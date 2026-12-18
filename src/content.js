@@ -48,6 +48,41 @@ async function storageRemove(keys) {
   });
 }
 
+function hasLoadedMedia(video) {
+  return (
+    video.readyState > 0 ||
+    (Number.isFinite(video.duration) && video.duration > 0) ||
+    Boolean(video.currentSrc)
+  );
+}
+
+function selectBestVideo() {
+  const videos = Array.from(document.querySelectorAll("video"));
+  let best = null;
+  let bestHasMedia = false;
+  let bestArea = 0;
+
+  for (const v of videos) {
+    const rect = v.getBoundingClientRect();
+    const area = rect.width * rect.height;
+    const loaded = hasLoadedMedia(v);
+
+    if (area <= 0 && !loaded) continue;
+
+    if (
+      !best ||
+      (loaded && !bestHasMedia) ||
+      (loaded === bestHasMedia && area > bestArea)
+    ) {
+      best = v;
+      bestHasMedia = loaded;
+      bestArea = area;
+    }
+  }
+
+  return best;
+}
+
 function checkUrlAndDom() {
   const videoId = getVideoIdFromUrl();
   debugLog(
@@ -76,18 +111,31 @@ function checkUrlAndDom() {
       currentVideoElement = null;
     }
 
-    if (!currentVideoElement) {
-      const videos = Array.from(document.querySelectorAll("video"));
-      let video = null;
-      let maxArea = 0;
-      for (const v of videos) {
-        const rect = v.getBoundingClientRect();
-        const area = rect.width * rect.height;
-        if (area > maxArea) {
-          maxArea = area;
-          video = v;
-        }
+    const bestVideo = selectBestVideo();
+
+    if (
+      currentVideoElement &&
+      bestVideo &&
+      bestVideo !== currentVideoElement &&
+      !hasLoadedMedia(currentVideoElement) &&
+      hasLoadedMedia(bestVideo)
+    ) {
+      debugLog("switching from empty video element to active player");
+      cleanupListeners();
+      if (saveInterval) {
+        clearInterval(saveInterval);
+        saveInterval = null;
       }
+      if (enforcerInterval) {
+        clearInterval(enforcerInterval);
+        enforcerInterval = null;
+      }
+      isEnforcing = false;
+      currentVideoElement = null;
+    }
+
+    if (!currentVideoElement) {
+      const video = bestVideo;
       debugLog("querySelector video:", video ? "found" : "NOT FOUND");
       if (video) {
         currentVideoElement = video;
@@ -158,14 +206,8 @@ async function initializeVideo(videoId, video) {
   debugLog("initializeVideo start - videoId:", videoId, "gen:", gen);
 
   const expiry = parseUnavailableAfter();
-  if (expiry && Date.now() > expiry) {
-    debugLog("VOD expired, removing");
-    await storageRemove(videoId);
-    delete watchedCache[videoId];
-    debugLog("VOD " + videoId + " is unavailable, progress deleted");
-    return;
-  }
-  currentVodExpiry = expiry;
+  currentVodExpiry = expiry && expiry > Date.now() ? expiry : null;
+
   let savedTime = 0;
   const result = await storageGet(videoId);
   const data = result[videoId];
@@ -443,7 +485,7 @@ function parseUnavailableAfter() {
   if (!content) return null;
   const match = content.match(/unavailable_after:\s*(\d{4}-\d{2}-\d{2})/);
   if (!match) return null;
-  const date = new Date(match[1] + "T00:00:00Z");
+  const date = new Date(match[1] + "T23:59:59Z");
   return isNaN(date.getTime()) ? null : date.getTime();
 }
 
